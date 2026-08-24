@@ -1,0 +1,66 @@
+{
+  "web": {
+    "examples": 500,
+    "source_lines": 500,
+    "unique_predictions": 500,
+    "examples_with_reply": 490,
+    "silent_examples": 10,
+    "mean_replies_per_example": 3.282,
+    "median_replies_per_example": 3.0,
+    "gold_spans": 1328,
+    "gold_span_coverage": 0.5218,
+    "first_reply_delta_median_sec": -1.6775,
+    "first_reply_within_2s_rate": 0.551,
+    "garbage_exclamation_examples": 6,
+    "output_file": "proactive_eval/outputs/mmduet2/web/pred.jsonl"
+  },
+  "tv": {
+    "examples": 500,
+    "source_lines": 950,
+    "unique_predictions": 500,
+    "examples_with_reply": 487,
+    "silent_examples": 13,
+    "mean_replies_per_example": 21.844,
+    "median_replies_per_example": 30.0,
+    "gold_spans": 500,
+    "gold_span_coverage": 0.83,
+    "first_reply_delta_median_sec": -28.835,
+    "first_reply_within_2s_rate": 0.1335,
+    "garbage_exclamation_examples": 7,
+    "output_file": "proactive_eval/outputs/mmduet2/tv/pred.jsonl"
+  },
+  "vad": {
+    "examples": 101,
+    "source_lines": 101,
+    "unique_predictions": 101,
+    "examples_with_reply": 80,
+    "silent_examples": 21,
+    "mean_replies_per_example": 31.4158,
+    "median_replies_per_example": 5,
+    "gold_spans": 107,
+    "gold_span_coverage": 0.5794,
+    "first_reply_delta_median_sec": -13.9175,
+    "first_reply_within_2s_rate": 0.0875,
+    "garbage_exclamation_examples": 1,
+    "output_file": "proactive_eval/outputs/mmduet2/vad/pred.jsonl"
+  },
+  "ego": {
+    "examples": 326,
+    "source_lines": 326,
+    "unique_predictions": 326,
+    "examples_with_reply": 326,
+    "silent_examples": 0,
+    "mean_replies_per_example": 180.0,
+    "median_replies_per_example": 180.0,
+    "gold_spans": 1575,
+    "gold_span_coverage": 1.0,
+    "first_reply_delta_median_sec": -50.83,
+    "first_reply_within_2s_rate": 0.0061,
+    "garbage_exclamation_examples": 0,
+    "output_file": "proactive_eval/outputs/mmduet2/ego/pred.jsonl"
+  },
+  "all": {
+    "examples": 1427,
+    "predictions_complete": true
+  }
+}

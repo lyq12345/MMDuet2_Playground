@@ -1,4 +1,5 @@
 import collections, math, json, copy, re, os
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from dataclasses import asdict, dataclass, field
 from tqdm import tqdm
 from PIL import Image
@@ -28,6 +29,7 @@ class ProactiveTestArguments(TrainingArguments):
     output_fname: str = ''
     start_idx: int = 0
     end_idx: int = None
+    frame_interval: float = None
 
     # generation arguments
     do_sample: bool = False
@@ -45,8 +47,17 @@ class ProactiveInferenceClient:
     def __init__(self, args=None, model=None, processor=None) -> None:
         self.args = args
         
+        if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8:
+            torch_dtype = torch.bfloat16
+        elif torch.cuda.is_available():
+            # V100: native fp16 only. is_bf16_supported() can be True via emulation.
+            torch_dtype = torch.float16
+        else:
+            torch_dtype = torch.float32
+        print(f"loading model with torch_dtype={torch_dtype}")
         self.model = model if model is not None else Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            args.llm_pretrained, torch_dtype=torch.bfloat16, attn_implementation=args.attn_implementation,
+            args.llm_pretrained, torch_dtype=torch_dtype, attn_implementation=args.attn_implementation,
+            use_cache=True,
         ).eval().to('cuda:0')
         self.processor = processor if processor is not None else AutoProcessor.from_pretrained(
             args.llm_pretrained
@@ -93,6 +104,8 @@ class ProactiveInferenceClient:
         self.all_keep_masks = list()
         if hasattr(self.model, 'reset_status'):
             self.model.reset_status()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def input_query_stream(self, conversation):
         if conversation[0]['role'] != 'system':
@@ -114,7 +127,30 @@ class ProactiveInferenceClient:
                 elif isinstance(input, (list, tuple)):
                     num_frames += self._recursive_stat_num_frames(input)
         return num_frames
-            
+
+    def _format_new_turns(self, turns, add_generation_prompt=True):
+        """Format continuation turns without injecting a default system prompt."""
+        parts = []
+        for message in turns:
+            parts.append(f"<|im_start|>{message['role']}\n")
+            content = message['content']
+            if isinstance(content, str):
+                parts.append(content)
+            else:
+                for item in content:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get('type') == 'image' or 'image' in item:
+                        parts.append("<|vision_start|><|image_pad|><|vision_end|>")
+                    elif item.get('type') == 'video' or 'video' in item:
+                        parts.append("<|vision_start|><|video_pad|><|vision_end|>")
+                    elif 'text' in item:
+                        parts.append(item['text'])
+            parts.append("<|im_end|>\n")
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n")
+        return ''.join(parts)
+
     def _encode_query(self, debug_print=False):
         newly_added_turns = list()
         while True:
@@ -128,59 +164,55 @@ class ProactiveInferenceClient:
             else:
                 break
 
-        text = self.processor.apply_chat_template(
-            self.history, tokenize=False, add_generation_prompt=True,
-        )
-
-        # Check if the last turn in the newly added turns explicitly requires a reply
-        if query.get('must_reply', False):
-            text += self.must_reply_prompt
-
-        if debug_print:
-            print("DEBUG text before generate:", text)
-
-        # Theoretically, the most standard approach should be:
-        # image_inputs, video_inputs = process_vision_info(self.history)
-        # This ensures that the loaded image_inputs, video_inputs correspond to the image placeholders in the text.
-        # However, the images and videos from previous turns have already been loaded before, so in this round we only need to load the latest turn's images and videos and merge them with the previous ones.
-        # In fact, the images and videos from previous rounds won't be used in this round's generate... because they have already been encoded by the LLM and placed in the KVCache. But to avoid errors, we still need to ensure that the images and videos from previous rounds are passed in, at least formally.
         new_image_inputs, new_video_inputs = process_vision_info(newly_added_turns)
-        if new_image_inputs is not None:
-            self.prev_image_inputs.extend(new_image_inputs)
-        if new_video_inputs is not None:
-            self.prev_video_inputs.extend(new_video_inputs)
-        image_inputs = copy.deepcopy(self.prev_image_inputs) if self.prev_image_inputs else None
-        video_inputs = copy.deepcopy(self.prev_video_inputs) if self.prev_video_inputs else None
-
         num_frames = self._recursive_stat_num_frames(new_image_inputs) + self._recursive_stat_num_frames(new_video_inputs)
         self.video_time += num_frames * self.frame_interval
         self.history[-1]['time'] = self.video_time
 
+        # Incremental encoding: only new turns/images go to the processor. Transformers 4.49
+        # computes cache_position as arange(0, L)[past_len:], so left-pad input_ids to
+        # past_len + new_len and it will slice out exactly the new tokens.
+        if self.past_key_values is None:
+            text = self.processor.apply_chat_template(
+                self.history, tokenize=False, add_generation_prompt=True,
+            )
+        else:
+            text = self._format_new_turns(newly_added_turns, add_generation_prompt=True)
+        if query.get('must_reply', False):
+            text += self.must_reply_prompt
+        if debug_print:
+            print("DEBUG text before generate:", text)
+
         inputs = self.processor(
             text=[text],
-            images=image_inputs,
-            videos=video_inputs,
+            images=new_image_inputs,
+            videos=new_video_inputs,
             padding=True,
             return_tensors="pt",
         )
         inputs = inputs.to("cuda:0")
 
-        if self.model.model.all_keep_masks:
-            assert inputs.input_ids.size(0) == 1, "token drop in inference only support batch size 1 now"
-            # Drop the visual tokens that were already dropped in previous rounds in the current input_ids as well
-            keep_mask = torch.ones_like(inputs.input_ids, dtype=torch.bool)
-            old_keep_mask = torch.cat(self.model.model.all_keep_masks, dim=1)
-            keep_mask[:, :old_keep_mask.size(1)] = old_keep_mask
-            inputs['input_ids'] = inputs.input_ids[keep_mask].unsqueeze(0)
-            inputs['attention_mask'] = inputs.attention_mask[keep_mask].unsqueeze(0)
+        past = self.past_key_values
+        if past is not None:
+            past_len = past.get_seq_length()
+            pad_id = self.processor.tokenizer.pad_token_id
+            if pad_id is None:
+                pad_id = self.processor.tokenizer.eos_token_id
+            pad_ids = torch.full(
+                (1, past_len), pad_id, dtype=inputs.input_ids.dtype, device=inputs.input_ids.device,
+            )
+            pad_mask = torch.zeros(
+                (1, past_len), dtype=inputs.attention_mask.dtype, device=inputs.attention_mask.device,
+            )
+            inputs['input_ids'] = torch.cat([pad_ids, inputs.input_ids], dim=1)
+            inputs['attention_mask'] = torch.cat([pad_mask, inputs.attention_mask], dim=1)
 
         model_output = self.model.generate(
             **inputs,
             max_new_tokens=512,
-            past_key_values=self.past_key_values,
+            past_key_values=past,
             return_dict_in_generate=True,
-            drop_method='none', drop_threshold=1.0, drop_absolute=True,      # no dropping
-            # The following parameters are if we want to sample more diverse answers. After testing, it was found that this sampling indeed greatly reduces the probability of the model remaining silent and also increases the diversity of replies.
+            drop_method='none', drop_threshold=1.0, drop_absolute=True,
             do_sample=self.do_sample, temperature=self.temperature, top_k=self.top_k
         )
 
@@ -252,7 +284,10 @@ def main():
     f_out = open(args.output_fname, 'a')
     wrapper = ProactiveInferenceClient(args)
 
-    if '2_sec_per_frame' in args.test_fname:
+    if args.frame_interval is not None:
+        frame_interval = args.frame_interval
+        print(f"setting frame_interval={frame_interval} from --frame_interval")
+    elif '2_sec_per_frame' in args.test_fname:
         print("setting 2_sec_per_frame for testing, parsed from test_fname")
         frame_interval = 2
     elif '1_sec_per_frame' in args.test_fname:
@@ -261,8 +296,12 @@ def main():
     elif '0.5_sec_per_frame' in args.test_fname:
         print("setting 0.5_sec_per_frame for testing, parsed from test_fname")
         frame_interval = 0.5
+    elif '2fps' in args.test_fname or 'magqa-2fps' in args.test_fname:
+        print("setting 0.5s/frame (2fps) from test_fname")
+        frame_interval = 0.5
     else:
-        raise ValueError(f"unknown fps setting for {args.test_fname}")
+        print(f"fps not specified in {args.test_fname}, defaulting to 1s/frame")
+        frame_interval = 1
     print(f"setting {frame_interval=} for testing on {args.test_fname=}")
     wrapper.set_fps(frame_interval=frame_interval)
 
@@ -273,8 +312,10 @@ def main():
         if example_i < args.start_idx: continue
         if example_i >= args.end_idx: break
         wrapper.reset()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         wrapper.input_query_stream(example['conversation'])
-        model_outputs = wrapper.inference(debug_print=(example_i - args.start_idx) < 2)
+        model_outputs = wrapper.inference(debug_print=False)
         res = {
             'question_id': example['question_id'],
             # 'model_response_list': [turn for turn in model_outputs['conversation'] if turn['role'] == 'assistant'],

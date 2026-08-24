@@ -7,12 +7,13 @@ import numpy as np
 import random
 import queue
 import threading
+import re
 
 
 NO_REPLY_STR = 'NO REPLY'
 URL = os.environ.get("LLM_EVALUATOR_URL", "http://localhost:30000/v1")
 MODEL = os.environ.get("LLM_EVALUATOR_MODEL", "Qwen/Qwen3-32B")
-API_KEY = os.environ.get("LLM_EVALUATOR_API_KEY", "None")
+API_KEY = os.environ.get("LLM_EVALUATOR_API_KEY")
 
 
 similarity_instruction = (
@@ -46,6 +47,9 @@ def calculate_similarity_score(question, pred, gold):
             {'role': 'system', 'content': similarity_instruction},
             {'role': 'user', 'content': model_input},
         ],
+        "thinking": {"type": "disabled"},
+        "temperature": 0,
+        "max_tokens": 8,
     }
 
     if "gemini-2.5" in MODEL:
@@ -59,26 +63,27 @@ def calculate_similarity_score(question, pred, gold):
     if random.random() < 0.1:
         print(f"sending data to LLM: {data}")
 
-    retry_times = 3
-    score = 0
+    retry_times = 8
+    last_error = None
     while retry_times > 0:
         if 'gpt' in MODEL:
             time.sleep(2)
         try:
-            response = requests.post(URL, json=data, headers=headers)
+            response = requests.post(URL, json=data, headers=headers, timeout=120)
             response.raise_for_status()
             model_output = response.json()['choices'][0]['message']['content']
             model_output = model_output.replace('<think>', '').replace('</think>', '').strip()
-            if model_output in ['3', '2', '1']:
-                score = int(model_output) - 1
-                retry_times = 0
-            else:
-                raise ValueError("model output must be numbers!")
+            score_match = re.search(r'(?<!\d)([123])(?!\d)', model_output)
+            if score_match:
+                return int(score_match.group(1)) - 1
+            raise ValueError(f"model output must be 1, 2, or 3, got {model_output!r}")
         except Exception as e:
+            last_error = e
             print(f"Error in calculate_similarity_score: {e}")
-            time.sleep(1.5)
             retry_times -= 1
-    return score
+            if retry_times:
+                time.sleep(min(30, 2 ** (8 - retry_times)))
+    raise RuntimeError(f"Judge API failed after 8 attempts: {last_error}")
 
 
 def calculate_is_repetition(previous_sents, pred_sent):
@@ -95,6 +100,9 @@ def calculate_is_repetition(previous_sents, pred_sent):
             {'role': 'system', 'content': repetition_instruction},
             {'role': 'user', 'content': model_input},
         ],
+        "thinking": {"type": "disabled"},
+        "temperature": 0,
+        "max_tokens": 8,
     }
 
     if "gemini-2.5" in MODEL:
@@ -109,23 +117,28 @@ def calculate_is_repetition(previous_sents, pred_sent):
     if random.random() < 0.1:
         print(f"sending data to LLM: {data}")
 
-    retry_times = 3
-    res = False
+    retry_times = 8
+    last_error = None
     while retry_times > 0:
         if 'gpt' in MODEL:
             time.sleep(1.5)
         try:
-            response = requests.post(URL, json=data, headers=headers)
+            response = requests.post(URL, json=data, headers=headers, timeout=120)
             response.raise_for_status()
             model_output = response.json()['choices'][0]['message']['content']
             model_output = model_output.replace('<think>', '').replace('</think>', '').strip()
-            res = model_output.lower().startswith('yes')
-            retry_times = 0
+            normalized_output = model_output.lower()
+            answer_match = re.search(r'\b(yes|no)\b', normalized_output)
+            if answer_match:
+                return answer_match.group(1) == 'yes'
+            raise ValueError(f"model output must be yes or no, got {model_output!r}")
         except Exception as e:
+            last_error = e
             print(f"Error in calculate_is_repetition: {e}")
-            time.sleep(1.5)
             retry_times -= 1
-    return res
+            if retry_times:
+                time.sleep(min(30, 2 ** (8 - retry_times)))
+    raise RuntimeError(f"Judge API failed after 8 attempts: {last_error}")
 
 
 def process_example(data):

@@ -112,11 +112,14 @@ class Qwen2_5_VisionPatchEmbed(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         target_dtype = self.proj.weight.dtype
+        # Conv3d with kernel (2,14,14) can fail on V100 ("too many resources requested for launch").
+        # Patch embedding stride equals kernel size, so conv3d is equivalent to a linear layer.
         hidden_states = hidden_states.view(
-            -1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size
+            -1, self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
         )
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
-        return hidden_states
+        weight = self.proj.weight.reshape(self.embed_dim, -1)
+        hidden_states = F.linear(hidden_states.to(dtype=target_dtype), weight, self.proj.bias)
+        return hidden_states.view(-1, self.embed_dim)
 
 
 class Qwen2_5_VisionRotaryEmbedding(nn.Module):
@@ -1562,8 +1565,8 @@ class Qwen2_5_VLModel(Qwen2_5_VLPreTrainedModel):
                 for i in range(len(self.all_drop_ratios)):
                     self.all_drop_ratios[i] += drop_ratio[i]
         else:
-            # 如果根本没进行drop（比如这轮input_ids中没有图片token）
-            self.all_keep_masks.append(torch.ones_like(input_ids, dtype=torch.bool))
+            # No dropping this step. Do not append dummy keep-masks: concatenating
+            # prefill+decode masks makes them longer than the next re-tokenized prompt.
             drop_ratio = None
 
         # decoder layers
